@@ -68,3 +68,56 @@ Also revisit if the handbook, the embedding model or `TOP_K` changes. After any 
 ### Not covered: the benchmark's 500-character chunks
 
 The pgvector vs Qdrant benchmark uses 500/100 (`common.py`) with a different splitter, corpus and embedding model. It compares database engines, so its value need not match, and its results say nothing about whether 600 is right here.
+
+## DD-02: Reciprocal Rank Fusion with k = 60
+
+| | |
+|---|---|
+| **Status** | Keep for the benchmark. Not tuned on this repo's data. |
+| **Applies to** | `RRF_K` in `hybrid_query.py` (pgvector vs Qdrant benchmark only) |
+| **Evaluated** | 2026-12-24, by reading the code and the original paper. No new benchmark was run. |
+
+### Decision
+
+Merge the vector and keyword result lists with Reciprocal Rank Fusion (RRF), using `k = 60` on both engines. Each list contributes its top 40 candidates (`CANDIDATES`), and the best 10 merged results are returned (`TOP_K`).
+
+The handbook chatbot (`src/naive_rag_engine.py`) uses vector search only, so this value does not affect it.
+
+The only reason recorded in the code is the comment "standard RRF constant". The reasoning below was worked out afterwards.
+
+### What k does
+
+A chunk scores `1 / (k + rank)` in each list it appears in, and the scores are added. A larger `k` makes a top rank count for less and agreement between the lists count for more.
+
+| | k = 1 | k = 60 |
+|---|---|---|
+| Rank 1 score | 0.500 | 0.0164 |
+| Rank 10 score | 0.091 | 0.0143 |
+| Rank 1 relative to rank 10 | 5.5x | 1.15x |
+
+### Why 60
+
+- **It is the published default.** Cormack, Clarke and Büttcher fixed it in pilot experiments for the [original RRF paper](https://plg.uwaterloo.ca/~gvcormac/cormacksigir09-rrf.pdf) (SIGIR 2009). They found it close to optimal, and that the exact value was not critical.
+- **It limits outliers.** One list's odd top pick cannot dominate the merged result. This is useful here because the keyword scorers differ: `ts_rank_cd` in Postgres, BM25 in Qdrant.
+- **It keeps the comparison fair.** With the same `k` on both engines, the constant is not a cause of differences between them.
+
+### Consequence: appearing in both lists always wins
+
+With 40 candidates per list, a chunk found by both lists always outranks a chunk found by only one:
+
+- Lowest possible score in both lists: `2 / (60 + 40)` = 0.0200
+- Highest possible score in one list: `1 / (60 + 1)` = 0.0164
+
+This holds for any `k` above 38 at this candidate depth. The downside is that an exact keyword match ranked first, but missing from the vector list, loses to a chunk ranked 40th in both.
+
+### Limits
+
+- **No relevance test backs this value here.** The benchmark measures speed, engine overlap and vector recall, not whether the merged results are the right ones.
+- **The paper's setting was different.** Its pilots merged 30 rankings over large TREC collections. This repo merges two.
+- **Old Qdrant versions may not use 60.** If the client or server rejects a custom `k`, `qdrant_fusion()` falls back to Qdrant's built-in default, and the engines may no longer match. The report labels this. The 2026-11-01 run shows `RRF k=60`, so it was not affected.
+
+### When to revisit
+
+- **If hybrid search is added to the chatbot:** compare values such as 10, 30 and 60 on the golden questions first.
+- **If `CANDIDATES` changes:** the "both lists always wins" rule holds only while `k` is greater than `CANDIDATES - 2`.
+- **If exact terms such as policy numbers or names rank too low:** try a smaller `k`, or weight the keyword list more heavily.
